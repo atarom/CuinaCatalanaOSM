@@ -7,6 +7,7 @@ on:
       timezone: "Europe/Madrid"
   workflow_dispatch:
 permissions:
+  actions: read
   contents: write
   pages: write
   id-token: write
@@ -22,27 +23,46 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
-      - name: Comprovar processament
-        run: node --test data-core.test.mjs
-      - name: Generar dades i comparar
-        run: node build-data.mjs
-      - name: Registrar historial i activitat periòdica
+        with:
+          ref: main
+      - name: Comprovar processament, generar dades i registrar historial
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add history.json
-          if ! git diff --cached --quiet; then
-            git -c commit.gpgsign=false commit -m 'data: registrar historial de cuina catalana'
-            git push origin HEAD:main
-          elif [ "${{ github.event_name }}" = "schedule" ]; then
-            age=$(( $(date -u +%s) - $(git log -1 --format=%ct) ))
-            if [ "$age" -ge 3888000 ]; then
-              git -c commit.gpgsign=false commit --allow-empty -m 'chore: comprovació periòdica de dades'
-              if ! git push origin HEAD:main; then
-                echo '::warning::No s’ha pogut registrar activitat a main'
+          for attempt in 1 2 3; do
+            git fetch --no-tags --depth=1 origin main
+            git reset --hard FETCH_HEAD
+            node --test data-core.test.mjs
+            node build-data.mjs
+            git add history.json
+            if ! git diff --cached --quiet; then
+              git -c commit.gpgsign=false commit -m 'data: registrar historial de cuina catalana'
+              if git push origin HEAD:main; then
+                exit 0
               fi
+            elif [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+              age=$(( $(date -u +%s) - $(git log -1 --format=%ct) ))
+              if [ "$age" -lt 3888000 ]; then
+                exit 0
+              fi
+              git -c commit.gpgsign=false commit --allow-empty -m 'chore: comprovació periòdica de dades'
+              if git push origin HEAD:main; then
+                exit 0
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo '::warning::No s’ha pogut registrar activitat a main'
+                exit 0
+              fi
+            else
+              exit 0
             fi
-          fi
+            if [ "$attempt" -lt 3 ]; then
+              echo '::warning::No s’ha pogut actualitzar main. Es tornaran a generar les dades amb la versió actual del repositori.'
+              sleep 5
+            fi
+          done
+          echo '::error::No s’ha pogut registrar l’historial després de tres intents'
+          exit 1
       - uses: actions/configure-pages@v6
       - name: Preparar web
         run: cp index.html script.js style.css data-client.mjs MapMarker.png favicon.ico site/
@@ -50,6 +70,24 @@ jobs:
         with:
           path: site
           name: github-pages-${{ github.run_attempt }}
+      - name: Esperar disponibilitat de l’artefacte
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: github-pages-${{ github.run_attempt }}
+        run: |
+          for attempt in $(seq 1 12); do
+            if names=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | select(.expired == false) | .name'); then
+              if [ "$(grep -Fxc -- "$ARTIFACT_NAME" <<< "$names")" -eq 1 ]; then
+                echo "Artefacte disponible: $ARTIFACT_NAME"
+                exit 0
+              fi
+            fi
+            if [ "$attempt" -lt 12 ]; then
+              sleep 5
+            fi
+          done
+          echo "::error::L’artefacte $ARTIFACT_NAME no està disponible o està duplicat"
+          exit 1
       - id: deployment
         uses: actions/deploy-pages@v5
         with:
